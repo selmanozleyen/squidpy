@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 from squidpy.gr import ripley
 
@@ -23,11 +23,35 @@ def test_ripley_G_max_dist_below_largest_distance():
 
     res = ripley(adata, cluster_key="cluster", mode="G", n_neigh=1, n_simulations=2, max_dist=5, n_steps=6, copy=True)
 
-    distances, _ = cKDTree(coords[:100]).query(coords[100:])
+    distances, _ = KDTree(coords[:100]).query(coords[100:])
     expected = (distances[:, None] <= res["bins"]).mean(axis=0)
     assert expected[-1] < 1
     stats = res["G_stat"]
     np.testing.assert_allclose(stats.loc[stats["cluster"] == "a", "stats"], expected)
+
+
+def test_ripley_F_shares_reference_points():
+    coords = np.random.default_rng(0).uniform(0, 100, size=(100, 2))
+    clusters = pd.Categorical(["a"] * 100 + ["b"] * 100)
+    adata = AnnData(np.zeros((200, 1)), obs={"cluster": clusters}, obsm={"spatial": np.vstack([coords, coords])})
+
+    stats = ripley(adata, cluster_key="cluster", mode="F", n_simulations=2, rng=0, copy=True)["F_stat"]
+
+    np.testing.assert_array_equal(
+        stats.loc[stats["cluster"] == "a", "stats"].to_numpy(),
+        stats.loc[stats["cluster"] == "b", "stats"].to_numpy(),
+    )
+
+
+@pytest.mark.parametrize("mode", ["F", "G"])
+def test_ripley_simulations_use_n_neigh(adata_ripley: AnnData, mode: str):
+    kwargs = {"cluster_key": CLUSTER_KEY, "mode": mode, "n_simulations": 3, "n_steps": 10, "rng": 0, "copy": True}
+    sims_1 = ripley(adata_ripley, n_neigh=1, **kwargs)["sims_stat"]["stats"].to_numpy()
+    sims_3 = ripley(adata_ripley, n_neigh=3, **kwargs)["sims_stat"]["stats"].to_numpy()
+
+    # pooling the 3 nearest distances shifts mass right, so the curve can only drop
+    assert np.all(sims_3 <= sims_1)
+    assert np.any(sims_3 < sims_1)
 
 
 @pytest.mark.parametrize("mode", ["F", "G", "L"])

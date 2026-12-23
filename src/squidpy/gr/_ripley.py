@@ -150,13 +150,15 @@ def ripley(
         f"Calculating Ripley's {mode} statistic for `{le.classes_.shape[0]}` clusters and `{n_simulations}` simulations"
     )
     obs_rng, *sim_rngs = np.random.default_rng(rng).spawn(n_simulations + 1)
+    if mode == "F":
+        # one set of reference points, shared by every cluster and every simulation
+        ref_points = _ppp(hull, n_simulations=1, n_observations=n_observations, rng=obs_rng)
 
     for i in np.arange(np.max(cluster_idx) + 1):
         coord_c = coordinates[cluster_idx == i, :]
         if mode == "F":
-            random = _ppp(hull, n_simulations=1, n_observations=n_observations, rng=obs_rng)
             tree_c = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(coord_c)
-            distances, _ = tree_c.kneighbors(random, n_neighbors=n_neigh)
+            distances, _ = tree_c.kneighbors(ref_points, n_neighbors=n_neigh)
             bins, obs_stats = _f_g_function(distances.squeeze(), support)
         elif mode == "G":
             tree_c = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(coord_c)
@@ -173,11 +175,11 @@ def ripley(
         random_i = _ppp(hull, n_simulations=1, n_observations=n_observations, rng=sim_rngs[i])
         if mode == "F":
             tree_i = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(random_i)
-            distances_i, _ = tree_i.kneighbors(random, n_neighbors=1)
+            distances_i, _ = tree_i.kneighbors(ref_points, n_neighbors=n_neigh)
             _, stats_i = _f_g_function(distances_i.squeeze(), support)
         elif mode == "G":
             tree_i = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(random_i)
-            distances_i, _ = tree_i.kneighbors(coordinates, n_neighbors=1)
+            distances_i, _ = tree_i.kneighbors(coordinates, n_neighbors=n_neigh)
             _, stats_i = _f_g_function(distances_i.squeeze(), support)
         else:
             _, stats_i = _l_function(random_i, support, N, area, metric)
