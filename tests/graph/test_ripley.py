@@ -54,6 +54,23 @@ def test_ripley_simulations_use_n_neigh(adata_ripley: AnnData, mode: str):
     assert np.any(sims_3 < sims_1)
 
 
+@pytest.mark.parametrize("mode", ["F", "G"])
+def test_ripley_null_matches_cluster_size(mode: str):
+    """Under complete spatial randomness each cluster lies inside its own null, whatever its size."""
+    rng = np.random.default_rng(0)
+    adata = AnnData(np.zeros((1000, 1)), obsm={"spatial": rng.uniform(0, 1000, size=(1000, 2))})
+    adata.obs[CLUSTER_KEY] = pd.Categorical(["big"] * 900 + ["small"] * 100)
+
+    res = ripley(adata, cluster_key=CLUSTER_KEY, mode=mode, n_neigh=1, n_simulations=39, max_dist=50, rng=0, copy=True)
+
+    for name in ("big", "small"):
+        obs = res[f"{mode}_stat"].query(f"{CLUSTER_KEY} == @name")["stats"].to_numpy()
+        sims = res["sims_stat"].query(f"{CLUSTER_KEY} == @name")
+        sims = sims.pivot(index="bins", columns="simulations", values="stats").to_numpy()
+        # a null with the wrong number of points puts the cluster many standard deviations away
+        assert np.all(np.abs(obs - sims.mean(axis=1)) <= 4 * sims.std(axis=1) + 1e-9), name
+
+
 @pytest.mark.parametrize("mode", ["F", "G", "L"])
 def test_ripley_modes(adata_ripley: AnnData, mode: str):
     adata = adata_ripley
@@ -76,7 +93,7 @@ def test_ripley_modes(adata_ripley: AnnData, mode: str):
 
     # assert shapes
     np.testing.assert_array_equal(adata.obs[CLUSTER_KEY].cat.categories, obs_df[CLUSTER_KEY].cat.categories)
-    assert obs_df.shape[1] == sims_df.shape[1]
+    assert set(sims_df.columns) == {"bins", CLUSTER_KEY, "simulations", "stats"}
     assert pvalues.shape[0] == adata.obs[CLUSTER_KEY].cat.categories.shape[0]
     assert bins.shape[0] == 50
 
@@ -123,7 +140,7 @@ def test_ripley_results(
     # assert shapes
     assert obs_df.shape == (n_steps * n_clusters, 3)
     assert bins.shape == (n_steps,)
-    assert sims_df.shape == (n_steps * n_simulations, 3)
+    assert sims_df.shape == (n_steps * n_simulations * n_clusters, 4)
     assert pvalues.shape == (n_clusters, n_steps)
 
     # assert first values is 0
@@ -147,9 +164,10 @@ def test_ripley_rng(adata_ripley: AnnData, mode: str):
     res2 = ripley(adata, rng=np.random.default_rng(42), **kw)
     res3 = ripley(adata, rng=np.random.default_rng(43), **kw)
 
-    sims1 = res1["sims_stat"].pivot(index="bins", columns="simulations", values="stats").to_numpy()
-    sims2 = res2["sims_stat"].pivot(index="bins", columns="simulations", values="stats").to_numpy()
-    sims3 = res3["sims_stat"].pivot(index="bins", columns="simulations", values="stats").to_numpy()
+    index = ["bins", CLUSTER_KEY]
+    sims1 = res1["sims_stat"].pivot(index=index, columns="simulations", values="stats").to_numpy()
+    sims2 = res2["sims_stat"].pivot(index=index, columns="simulations", values="stats").to_numpy()
+    sims3 = res3["sims_stat"].pivot(index=index, columns="simulations", values="stats").to_numpy()
 
     # same seed -> identical simulations
     np.testing.assert_array_equal(sims1, sims2)
@@ -180,11 +198,11 @@ def test_ripley_L_csr_is_identity():
     )
     bins = res["bins"]
     obs = res["L_stat"].pivot(index="bins", columns=CLUSTER_KEY, values="stats").to_numpy()
-    sims = res["sims_stat"].pivot(index="bins", columns="simulations", values="stats").to_numpy()
+    sims = res["sims_stat"].groupby("bins", observed=True)["stats"].mean().to_numpy()
 
     # no edge correction, so L(d) is slightly below d near the border of the region
     np.testing.assert_allclose(obs[1:] / bins[1:, None], 1, atol=0.1)
-    np.testing.assert_allclose(sims[1:].mean(axis=1) / bins[1:], 1, atol=0.1)
+    np.testing.assert_allclose(sims[1:] / bins[1:], 1, atol=0.1)
 
 
 @pytest.mark.parametrize("mode", ["F", "G", "L"])

@@ -72,8 +72,11 @@ def ripley(
 
     Where :math:`d_{i,j}` represents:
 
-        - distances to a random Spatial Poisson Point Process for `'F'`.
-        - distances to any other point of the dataset for `'G'`.
+        - distances from random reference points to the cluster for `'F'`.
+        - distances from the cells of the other clusters to the cluster for `'G'`.
+
+    The simulations of each cluster place as many points as the cluster has uniformly in the convex hull
+    of all cells, and measure them the same way.
 
     `'L'` we first need to compute :math:`K(t)`, which is defined as:
 
@@ -107,7 +110,7 @@ def ripley(
     n_simulations
         How many simulations to run for computing p-values.
     n_observations
-        How many observations to generate for the Spatial Poisson Point Process.
+        Number of random reference points for `'F'`. Not used by `'G'` and `'L'`.
     max_dist
         Maximum distances for the support. If `None`, `max_dist=`:math:`\sqrt{area \over 2}`.
     n_steps
@@ -143,57 +146,49 @@ def ripley(
     # prepare labels
     le = LabelEncoder().fit(clusters)
     cluster_idx = le.transform(clusters)
-    obs_arr = np.empty((le.classes_.shape[0], n_steps))
+    n_clusters = le.classes_.shape[0]
 
     start = logg.info(
-        f"Calculating Ripley's {mode} statistic for `{le.classes_.shape[0]}` clusters and `{n_simulations}` simulations"
+        f"Calculating Ripley's {mode} statistic for `{n_clusters}` clusters and `{n_simulations}` simulations"
     )
-    obs_rng, *sim_rngs = np.random.default_rng(rng).spawn(n_simulations + 1)
-    if mode == "F":
-        # one set of reference points, shared by every cluster and every simulation
-        ref_points = _ppp(hull, n_simulations=1, n_observations=n_observations, rng=obs_rng)
+    ref_rng, *cluster_rngs = np.random.default_rng(rng).spawn(n_clusters + 1)
+    # F: one set of reference points, shared by every cluster and every simulation
+    ref_points = _ppp(hull, n_simulations=1, n_observations=n_observations, rng=ref_rng) if mode == "F" else None
 
-    for i in np.arange(np.max(cluster_idx) + 1):
-        coord_c = coordinates[cluster_idx == i, :]
-        if mode == "F":
-            tree_c = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(coord_c)
-            distances, _ = tree_c.kneighbors(ref_points, n_neighbors=n_neigh)
-            bins, obs_stats = _f_g_function(distances.squeeze(), support)
-        elif mode == "G":
-            tree_c = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(coord_c)
-            distances, _ = tree_c.kneighbors(coordinates[cluster_idx != i, :], n_neighbors=n_neigh)
-            bins, obs_stats = _f_g_function(distances.squeeze(), support)
-        else:
-            bins, obs_stats = _l_function(coord_c, support, area, metric)
-        obs_arr[i] = obs_stats
+    def statistic(pattern: NDArrayA, query: NDArrayA) -> NDArrayA:
+        if mode == "L":
+            return _l_function(pattern, support, area, metric)[1]
+        tree = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(pattern)
+        distances, _ = tree.kneighbors(ref_points if mode == "F" else query)
+        return _f_g_function(distances, support)[1]
 
-    sims = np.empty((n_simulations, len(bins)))
+    obs_arr = np.empty((n_clusters, n_steps))
+    sims = np.empty((n_clusters, n_simulations, n_steps))
+    for c in range(n_clusters):
+        pattern, query = coordinates[cluster_idx == c], coordinates[cluster_idx != c]
+        obs_arr[c] = statistic(pattern, query)
+        # null: complete spatial randomness with as many points as the cluster, measured like the cluster
+        for s, sim_rng in enumerate(cluster_rngs[c].spawn(n_simulations)):
+            random_s = _ppp(hull, n_simulations=1, n_observations=len(pattern), rng=sim_rng).reshape(-1, 2)
+            sims[c, s] = statistic(random_s, query)
+
     # the observation counts as one of the n_simulations + 1 patterns in both tails
-    pvalues_greater = np.ones((le.classes_.shape[0], len(bins)))
-    pvalues_less = np.ones((le.classes_.shape[0], len(bins)))
+    greater = 1 + (sims >= obs_arr[:, None]).sum(axis=1)
+    less = 1 + (sims <= obs_arr[:, None]).sum(axis=1)
+    pvalues = np.minimum(greater, less) / (n_simulations + 1)
 
-    for i in range(n_simulations):
-        random_i = _ppp(hull, n_simulations=1, n_observations=n_observations, rng=sim_rngs[i])
-        if mode == "F":
-            tree_i = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(random_i)
-            distances_i, _ = tree_i.kneighbors(ref_points, n_neighbors=n_neigh)
-            _, stats_i = _f_g_function(distances_i.squeeze(), support)
-        elif mode == "G":
-            tree_i = NearestNeighbors(metric=metric, n_neighbors=n_neigh).fit(random_i)
-            distances_i, _ = tree_i.kneighbors(coordinates, n_neighbors=n_neigh)
-            _, stats_i = _f_g_function(distances_i.squeeze(), support)
-        else:
-            _, stats_i = _l_function(random_i, support, area, metric)
-
-        for j in range(obs_arr.shape[0]):
-            pvalues_greater[j] += stats_i >= obs_arr[j]
-            pvalues_less[j] += stats_i <= obs_arr[j]
-        sims[i] = stats_i
-
-    pvalues = np.minimum(pvalues_greater, pvalues_less) / (n_simulations + 1)
-
+    bins = support
     obs_df = _reshape_res(obs_arr.T, columns=le.classes_, index=bins, var_name=cluster_key)
-    sims_df = _reshape_res(sims.T, columns=np.arange(n_simulations), index=bins, var_name="simulations")
+    sims_df = pd.concat(
+        [
+            _reshape_res(sims[c].T, columns=np.arange(n_simulations), index=bins, var_name="simulations").assign(
+                **{cluster_key: name}
+            )
+            for c, name in enumerate(le.classes_)
+        ],
+        ignore_index=True,
+    )
+    sims_df[cluster_key] = pd.Categorical(sims_df[cluster_key], categories=le.classes_)
 
     res = {f"{mode}_stat": obs_df, "sims_stat": sims_df, "bins": bins, "pvalues": pvalues}
 
